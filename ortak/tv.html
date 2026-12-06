@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ekran Yansıt</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+#ekran{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain}
+#bilgi{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);-webkit-transform:translateX(-50%);
+ background:rgba(0,0,0,.75);color:#fff;font:20px sans-serif;padding:12px 22px;
+ border-radius:12px;transition:opacity 1s;white-space:nowrap}
+</style></head><body>
+<img id="ekran" alt="">
+<div id="bilgi">Bağlanıyor…</div>
+<script>
+/* Ekran Yansıt — TV sayfası. PC ve Android sürümü aynı sayfayı kullanır.
+   1) WebSocket: görüntü + ses (en iyi mod)
+   2) MJPEG akışı: sadece görüntü
+   3) Tek tek resim: en uyumlu, en yavaş                      */
+var img = document.getElementById('ekran');
+var bilgi = document.getElementById('bilgi');
+var ara = location.search;
+var TAMPON = parseFloat((ara.match(/tampon=([0-9.]+)/) || [0, '0.08'])[1]);
+var mod = ara.indexOf('mod=resim') >= 0 ? 'resim' : (ara.indexOf('mod=akis') >= 0 ? 'akis' : 'ws');
+var ilkKare = false, gizleZaman = null;
+
+function mesaj(t, sure) {
+  bilgi.innerHTML = t; bilgi.style.opacity = 1;
+  if (gizleZaman) clearTimeout(gizleZaman);
+  if (sure) gizleZaman = setTimeout(function () { bilgi.style.opacity = 0; }, sure);
+}
+
+/* ---------------- Ses (Web Audio) ---------------- */
+var AC = window.AudioContext || window.webkitAudioContext;
+var sesCtx = null, sesHz = 48000, sesKanal = 2, sesVar = false, sonraki = 0;
+
+function sesiAc() {
+  if (!AC || !sesVar) return;
+  try {
+    if (!sesCtx) sesCtx = new AC();
+    if (sesCtx.state === 'suspended' && sesCtx.resume) sesCtx.resume();
+  } catch (e) {}
+  setTimeout(sesDurumu, 300);
+}
+function sesDurumu() {
+  if (!sesVar) return;
+  if (!AC) { mesaj('Bu TV tarayıcısı sesi desteklemiyor', 5000); return; }
+  if (!sesCtx || sesCtx.state !== 'running') mesaj('🔊 Sesi açmak için kumandada OK tuşuna bas');
+  else mesaj('Yansıtma açık 🔊', 2500);
+}
+function sesCal(buf) {
+  if (!sesCtx || sesCtx.state !== 'running') return;
+  var s = new Int16Array(buf.slice(1));
+  var kn = sesKanal, n = Math.floor(s.length / kn), cik = kn >= 2 ? 2 : 1;
+  if (n <= 0) return;
+  var ab = sesCtx.createBuffer(cik, n, sesHz);
+  for (var c = 0; c < cik; c++) {
+    var d = ab.getChannelData(c);
+    for (var i = 0; i < n; i++) d[i] = s[i * kn + c] / 32768;
+  }
+  var src = sesCtx.createBufferSource();
+  src.buffer = ab; src.connect(sesCtx.destination);
+  var t = sesCtx.currentTime;
+  // Geride kaldıysa veya gecikme birikti ise yeniden hizala
+  if (sonraki < t + 0.01 || sonraki > t + TAMPON + 0.35) sonraki = t + TAMPON;
+  src.start(sonraki);
+  sonraki += ab.duration;
+}
+
+/* ---------------- Görüntü ---------------- */
+var URLx = window.URL || window.webkitURL;
+var yukleniyor = false, bekleyen = null, eskiUrl = null;
+function kareGoster(buf) {
+  if (yukleniyor) { bekleyen = buf; return; } // TV yavaşsa ara kareleri at
+  yukleniyor = true;
+  var blob = new Blob([new Uint8Array(buf, 1)], { type: 'image/jpeg' });
+  var u = URLx.createObjectURL(blob);
+  img.onload = img.onerror = function () {
+    if (eskiUrl) URLx.revokeObjectURL(eskiUrl);
+    eskiUrl = u; yukleniyor = false;
+    if (!ilkKare) { ilkKare = true; if (sesVar) sesDurumu(); else mesaj('Yansıtma açık', 2500); }
+    if (bekleyen) { var b = bekleyen; bekleyen = null; kareGoster(b); }
+  };
+  img.src = u;
+}
+
+/* ---------------- 1) WebSocket ---------------- */
+function wsBaglan() {
+  if (!window.WebSocket || !window.Blob || !URLx) { akisBaslat(); return; }
+  var ws, gelenOldu = false;
+  try { ws = new WebSocket('ws://' + location.host + '/ws'); } catch (e) { akisBaslat(); return; }
+  ws.binaryType = 'arraybuffer';
+  var zaman = setTimeout(function () {
+    if (!gelenOldu && !ilkKare) { try { ws.close(); } catch (e) {} mod = 'akis'; akisBaslat(); }
+  }, 6000);
+  ws.onmessage = function (ev) {
+    gelenOldu = true;
+    if (typeof ev.data === 'string') {
+      try {
+        var m = JSON.parse(ev.data);
+        if (m.ses) { sesVar = true; sesHz = m.ses.hz; sesKanal = m.ses.kanal; sesiAc(); }
+        else if (m.ses === null) { sesVar = false; }
+        if (m.ad) document.title = m.ad + ' — Ekran Yansıt';
+      } catch (e) {}
+      return;
+    }
+    var tip = new Uint8Array(ev.data, 0, 1)[0];
+    if (tip === 1) kareGoster(ev.data);
+    else if (tip === 2) sesCal(ev.data);
+  };
+  ws.onclose = function () {
+    clearTimeout(zaman);
+    if (mod === 'ws') { if (ilkKare) mesaj('Bağlantı koptu, yeniden bağlanıyor…'); setTimeout(wsBaglan, 1500); }
+  };
+}
+
+/* ---------------- 2) MJPEG akışı ---------------- */
+function akisBaslat() {
+  mod = 'akis';
+  img.onload = function () { if (!ilkKare) { ilkKare = true; mesaj('Yansıtma açık (sessiz mod)', 3000); } };
+  img.onerror = function () { setTimeout(akisBaslat, 1500); };
+  img.src = '/stream?t=' + new Date().getTime();
+  setTimeout(function () { if (!ilkKare) resimDongusu(); }, 5000);
+}
+
+/* ---------------- 3) Tek tek resim ---------------- */
+var sayac = 0;
+function resimDongusu() {
+  mod = 'resim';
+  var yeni = new Image();
+  yeni.onload = function () {
+    img.src = yeni.src;
+    if (!ilkKare) { ilkKare = true; mesaj('Yansıtma açık (uyumlu mod, sessiz)', 3000); }
+    setTimeout(resimDongusu, 10);
+  };
+  yeni.onerror = function () { mesaj('Cihaza bağlanılamıyor, yeniden deneniyor…'); setTimeout(resimDongusu, 1500); };
+  yeni.src = '/kare.jpg?n=' + (sayac++);
+}
+
+/* ---------------- Kumanda ---------------- */
+function tamEkran() {
+  var e = document.documentElement;
+  var f = e.requestFullscreen || e.webkitRequestFullscreen || e.mozRequestFullScreen || e.msRequestFullscreen;
+  if (f) { try { f.call(e); } catch (x) {} }
+}
+function dokunus() { sesiAc(); tamEkran(); }
+document.addEventListener('click', dokunus);
+document.addEventListener('keydown', function (ev) { if (ev.keyCode === 13 || ev.keyCode === 32) dokunus(); });
+
+if (mod === 'resim') resimDongusu(); else if (mod === 'akis') akisBaslat(); else wsBaglan();
+</script></body></html>
