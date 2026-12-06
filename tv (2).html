@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ekran Yansıt</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+#ekran,#video{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;display:none}
+#bilgi{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);-webkit-transform:translateX(-50%);
+ background:rgba(0,0,0,.78);color:#fff;font:22px sans-serif;padding:12px 24px;
+ border-radius:12px;transition:opacity 1s;white-space:nowrap}
+#istat{position:absolute;right:12px;top:10px;color:#9f9;font:14px monospace;background:rgba(0,0,0,.6);
+ padding:4px 8px;border-radius:6px;display:none}
+</style></head><body>
+<video id="video" muted playsinline></video>
+<img id="ekran" alt="">
+<div id="bilgi">Bağlanıyor…</div>
+<div id="istat"></div>
+<script>
+/* Ekran Yansıt — TV sayfası (PC ve Android aynı sayfayı kullanır)
+   1) Hızlı mod : H.264 + AAC parçalı MP4, Media Source Extensions (4K'ya kadar)
+   2) Uyumlu mod: WebSocket JPEG kareler + PCM ses (Web Audio)
+   3) MJPEG akışı, 4) tek tek resim — en eski tarayıcılar için, sessiz
+   Adres seçenekleri: ?mod=jpeg | ?mod=akis | ?mod=resim   ?istat=1   ?tampon=0.08 */
+var img = document.getElementById('ekran');
+var video = document.getElementById('video');
+var bilgi = document.getElementById('bilgi');
+var istat = document.getElementById('istat');
+var ara = location.search;
+var TAMPON = parseFloat((ara.match(/tampon=([0-9.]+)/) || [0, '0.08'])[1]);
+var ISTAT = ara.indexOf('istat=1') >= 0;
+var HEDEF = parseFloat((ara.match(/gecikme=([0-9.]+)/) || [0, '0.15'])[1]);  // hedef tampon (sn)
+var ilkKare = false, gizleZaman = null, ws = null, mod = 'video', sesAcildi = false;
+
+function mesaj(t, sure) {
+  bilgi.innerHTML = t; bilgi.style.opacity = 1;
+  if (gizleZaman) clearTimeout(gizleZaman);
+  if (sure) gizleZaman = setTimeout(function () { bilgi.style.opacity = 0; }, sure);
+}
+function goster(el) { img.style.display = (el === img) ? 'block' : 'none'; video.style.display = (el === video) ? 'block' : 'none'; }
+function hazir(ek) {
+  if (ilkKare) return; ilkKare = true;
+  if (mod === 'video') mesaj(sesAcildi ? 'Yansıtma açık 🔊' : '🔊 Sesi açmak için kumandada OK tuşuna bas', sesAcildi ? 2500 : 0);
+  else if (sesVar) sesDurumu(); else mesaj('Yansıtma açık' + (ek || ''), 2500);
+}
+
+/* =================== 1) HIZLI MOD: MSE =================== */
+var MS = window.MediaSource || window.WebKitMediaSource;
+var ms = null, sb = null, bekleyen = [], temizZaman = 0, sonIlerleme = 0, sonZaman = -1, hataSayisi = 0;
+
+function videoDestekli() {
+  return !!(MS && MS.isTypeSupported && MS.isTypeSupported('video/mp4; codecs="avc1.640028,mp4a.40.2"'));
+}
+function codecBul(u8) {
+  var c = 'avc1.640028', ses = false;
+  for (var i = 0; i < u8.length - 8; i++) {
+    if (u8[i] === 0x61 && u8[i + 1] === 0x76 && u8[i + 2] === 0x63 && u8[i + 3] === 0x43) {      // avcC
+      var h = function (b) { return (b < 16 ? '0' : '') + b.toString(16); };
+      c = 'avc1.' + h(u8[i + 5]) + h(u8[i + 6]) + h(u8[i + 7]);
+    }
+    if (u8[i] === 0x6d && u8[i + 1] === 0x70 && u8[i + 2] === 0x34 && u8[i + 3] === 0x61) ses = true; // mp4a
+  }
+  return 'video/mp4; codecs="' + c + (ses ? ',mp4a.40.2' : '') + '"';
+}
+function videoBaslat(initBuf) {
+  var tip = codecBul(new Uint8Array(initBuf));
+  if (MS.isTypeSupported && !MS.isTypeSupported(tip)) {
+    mesaj('Bu TV bu çözünürlüğü çözemiyor. PC\'de çözünürlüğü düşür. Uyumlu moda geçiliyor…', 6000);
+    jpegeGec(); return;
+  }
+  bekleyen = [initBuf]; sb = null;
+  ms = new MS();
+  video.src = URL.createObjectURL(ms);
+  ms.addEventListener('sourceopen', function () {
+    try { sb = ms.addSourceBuffer(tip); } catch (e) { mesaj('Video açılamadı: ' + e.message, 6000); jpegeGec(); return; }
+    sb.mode = 'segments';
+    sb.addEventListener('updateend', ekle);
+    ekle();
+  });
+  goster(video);
+  var p = video.play(); if (p && p.catch) p.catch(function () {});
+}
+function ekle() {
+  if (!sb || sb.updating) return;
+  var simdi = Date.now();
+  if (simdi - temizZaman > 10000 && video.currentTime > 15) {       // eski tamponu boşalt
+    temizZaman = simdi;
+    try { sb.remove(0, video.currentTime - 8); return; } catch (e) {}
+  }
+  if (!bekleyen.length) return;
+  var b = bekleyen.shift();
+  try { sb.appendBuffer(b); }
+  catch (e) {
+    if (e.name === 'QuotaExceededError') { bekleyen.unshift(b); try { sb.remove(0, video.currentTime - 2); } catch (x) {} }
+  }
+}
+/* Canlı kenarda kal: gecikme birikirse ileri atla veya hafifçe hızlan */
+setInterval(function () {
+  if (mod !== 'video' || !sb || !video.buffered.length) return;
+  var son = video.buffered.length - 1;
+  var bas = video.buffered.start(son), uc = video.buffered.end(son);
+  if (video.currentTime < bas) video.currentTime = bas;
+  var gecikme = uc - video.currentTime;
+  if (gecikme > 0.6) { video.currentTime = Math.max(bas, uc - 0.1); }
+  else if (gecikme > HEDEF) { video.playbackRate = 1.1; }
+  else { video.playbackRate = 1.0; }
+  if (video.paused) { var p = video.play(); if (p && p.catch) p.catch(function () {}); }
+  if (video.currentTime !== sonZaman) { sonZaman = video.currentTime; sonIlerleme = Date.now(); if (video.readyState >= 2) hazir(); }
+  if (ISTAT) { istat.style.display = 'block'; istat.innerHTML = 'gecikme ' + (gecikme * 1000 | 0) + ' ms · ' + video.videoWidth + 'x' + video.videoHeight; }
+}, 100);
+video.addEventListener('error', function () {
+  hataSayisi++;
+  mesaj('Video hatası, yeniden bağlanıyor…', 3000);
+  if (hataSayisi >= 3) { jpegeGec(); return; }
+  if (ws) try { ws.close(); } catch (e) {}
+});
+
+/* =================== 2) UYUMLU MOD: JPEG + PCM =================== */
+var AC = window.AudioContext || window.webkitAudioContext;
+var sesCtx = null, sesHz = 48000, sesKanal = 2, sesVar = false, sonraki = 0;
+function sesiAc() {
+  sesAcildi = true;
+  video.muted = false;
+  var p = video.play(); if (p && p.catch) p.catch(function () {});
+  if (AC && sesVar) {
+    try { if (!sesCtx) sesCtx = new AC(); if (sesCtx.state === 'suspended' && sesCtx.resume) sesCtx.resume(); } catch (e) {}
+  }
+  setTimeout(function () { if (mod === 'video') { if (ilkKare) mesaj('Yansıtma açık 🔊', 2500); } else sesDurumu(); }, 300);
+}
+function sesDurumu() {
+  if (!sesVar) { if (ilkKare) mesaj('Yansıtma açık', 2500); return; }
+  if (!AC) { mesaj('Bu TV tarayıcısı sesi desteklemiyor', 5000); return; }
+  if (!sesCtx || sesCtx.state !== 'running') mesaj('🔊 Sesi açmak için kumandada OK tuşuna bas');
+  else mesaj('Yansıtma açık 🔊', 2500);
+}
+function sesCal(buf) {
+  if (!sesCtx || sesCtx.state !== 'running') return;
+  var s = new Int16Array(buf.slice(1));
+  var kn = sesKanal, n = Math.floor(s.length / kn), cik = kn >= 2 ? 2 : 1;
+  if (n <= 0) return;
+  var ab = sesCtx.createBuffer(cik, n, sesHz);
+  for (var c = 0; c < cik; c++) { var d = ab.getChannelData(c); for (var i = 0; i < n; i++) d[i] = s[i * kn + c] / 32768; }
+  var src = sesCtx.createBufferSource(); src.buffer = ab; src.connect(sesCtx.destination);
+  var t = sesCtx.currentTime;
+  if (sonraki < t + 0.01 || sonraki > t + TAMPON + 0.35) sonraki = t + TAMPON;
+  src.start(sonraki); sonraki += ab.duration;
+}
+var URLx = window.URL || window.webkitURL, yukleniyor = false, bekleyenKare = null, eskiUrl = null;
+function kareGoster(buf) {
+  if (yukleniyor) { bekleyenKare = buf; return; }
+  yukleniyor = true;
+  var u = URLx.createObjectURL(new Blob([new Uint8Array(buf, 1)], { type: 'image/jpeg' }));
+  img.onload = img.onerror = function () {
+    if (eskiUrl) URLx.revokeObjectURL(eskiUrl);
+    eskiUrl = u; yukleniyor = false; goster(img); hazir();
+    if (bekleyenKare) { var b = bekleyenKare; bekleyenKare = null; kareGoster(b); }
+  };
+  img.src = u;
+}
+function jpegeGec() {
+  if (mod === 'jpeg') return;
+  mod = 'jpeg'; ilkKare = false;
+  try { video.removeAttribute('src'); video.load(); } catch (e) {}
+  sb = null; ms = null;
+  if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} }
+  wsBaglan();
+}
+
+/* =================== WebSocket =================== */
+function wsBaglan() {
+  if (!window.WebSocket || !window.Blob || !URLx) { akisBaslat(); return; }
+  var gelenOldu = false, s;
+  try { s = new WebSocket('ws://' + location.host + '/ws?mod=' + mod); } catch (e) { akisBaslat(); return; }
+  ws = s; s.binaryType = 'arraybuffer';
+  var zaman = setTimeout(function () { if (!gelenOldu && !ilkKare) { try { s.close(); } catch (e) {} mod = 'akis'; akisBaslat(); } }, 8000);
+  s.onmessage = function (ev) {
+    gelenOldu = true;
+    if (typeof ev.data === 'string') {
+      var m = {}; try { m = JSON.parse(ev.data); } catch (e) {}
+      if (m.mod === 'jpeg' && mod === 'video') { jpegeGec(); return; }
+      if (m.ses) { sesVar = true; sesHz = m.ses.hz; sesKanal = m.ses.kanal; if (sesAcildi) sesiAc(); }
+      else if (m.ses === null) sesVar = false;
+      if (m.ad) document.title = m.ad + ' — Ekran Yansıt';
+      return;
+    }
+    var tip = new Uint8Array(ev.data, 0, 1)[0];
+    if (tip === 3) { videoBaslat(ev.data.slice(1)); }
+    else if (tip === 4) { bekleyen.push(ev.data.slice(1)); if (bekleyen.length > 200) bekleyen.splice(1, 100); ekle(); }
+    else if (tip === 1) { if (mod === 'video') mod = 'jpeg'; kareGoster(ev.data); }   // Android: hep JPEG
+    else if (tip === 2) sesCal(ev.data);
+  };
+  s.onclose = function () {
+    clearTimeout(zaman);
+    if (ws !== s) return;
+    if (mod === 'video' || mod === 'jpeg') {
+      if (ilkKare) mesaj('Bağlantı koptu, yeniden bağlanıyor…');
+      ilkKare = false;
+      setTimeout(wsBaglan, 1500);
+    }
+  };
+}
+/* Görüntü 6 sn ilerlemezse yeniden bağlan */
+setInterval(function () {
+  if (mod === 'video' && ilkKare && Date.now() - sonIlerleme > 6000 && ws) { ilkKare = false; try { ws.close(); } catch (e) {} }
+}, 2000);
+
+/* =================== 3) MJPEG ve 4) tek resim =================== */
+function akisBaslat() {
+  mod = 'akis';
+  img.onload = function () { goster(img); hazir(' (sessiz mod)'); };
+  img.onerror = function () { setTimeout(akisBaslat, 1500); };
+  img.src = '/stream?t=' + new Date().getTime();
+  setTimeout(function () { if (!ilkKare) resimDongusu(); }, 5000);
+}
+var sayac = 0;
+function resimDongusu() {
+  mod = 'resim';
+  var yeni = new Image();
+  yeni.onload = function () { img.src = yeni.src; goster(img); hazir(' (uyumlu mod, sessiz)'); setTimeout(resimDongusu, 10); };
+  yeni.onerror = function () { mesaj('Cihaza bağlanılamıyor, yeniden deneniyor…'); setTimeout(resimDongusu, 1500); };
+  yeni.src = '/kare.jpg?n=' + (sayac++);
+}
+
+/* =================== Kumanda =================== */
+function tamEkran() {
+  var e = document.documentElement;
+  var f = e.requestFullscreen || e.webkitRequestFullscreen || e.mozRequestFullScreen || e.msRequestFullscreen;
+  if (f) { try { f.call(e); } catch (x) {} }
+}
+function dokunus() { sesiAc(); tamEkran(); }
+document.addEventListener('click', dokunus);
+document.addEventListener('keydown', function (ev) { if (ev.keyCode === 13 || ev.keyCode === 32) dokunus(); });
+
+if (ara.indexOf('mod=resim') >= 0) resimDongusu();
+else if (ara.indexOf('mod=akis') >= 0) akisBaslat();
+else { if (ara.indexOf('mod=jpeg') >= 0 || !videoDestekli()) mod = 'jpeg'; wsBaglan(); }
+</script></body></html>

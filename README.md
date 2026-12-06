@@ -1,17 +1,32 @@
-# Ekran Yansıt 2.0
+# Ekran Yansıt 3.0
 
 PC'nin (ve istersen telefonun) **ekranını ve sesini** aynı Wi-Fi'deki TV'ye yansıtır.
 TV'ye hiçbir şey kurulmaz: TV'nin internet tarayıcısı yeterli.
 
 ## PC'de kullanım
-1. `EkranYansit.exe`'yi aç.
+1. `EkranYansit.exe`'yi aç (yanında `ffmpeg.exe` olmalı — ikisi aynı klasörde dursun).
 2. Pencerede yazan adresi (ör. `http://192.168.1.35:8080`) TV'nin tarayıcısında aç.
 3. Kumandada **OK** tuşuna bas: tam ekran olur ve ses açılır.
 
 İlk açılışta Windows Güvenlik Duvarı izin ister: **Özel ağlar** kutusunu işaretleyip izin ver.
 
-Ayarlar: ekran seçimi (birden çok monitör), çözünürlük (720p / 1080p / orijinal), kalite, FPS,
-sesi aç/kapat, fare imleci, duraklat.
+**Hızlı mod:** Görüntü ekran kartının donanım kodlayıcısıyla (NVIDIA / Intel / AMD) H.264'e
+sıkıştırılır, ses AAC olarak aynı akışa eklenir. 4K 60 FPS'ye kadar. TV video çözemiyorsa program
+kendiliğinden **uyumlu moda** (JPEG kareler) geçer.
+
+Ayarlar: çözünürlük (720p / 1080p / 1440p / 4K / orijinal), 30–60 FPS, kalite (bit hızı),
+ekran seçimi, ses aç/kapat, ses senkronu (±50 ms adımlarla), duraklat.
+
+### Ses sadece TV'den çıksın
+Ses kartında **PC hoparlörü: Sustur** seçiliyse (varsayılan) yansıtma başlayınca PC'nin sesi kapanır,
+TV'den gelir; yansıtma bitince veya program kapanınca PC sesi eski haline döner.
+
+Bazı ses sürücülerinde PC'yi susturmak TV'ye giden sesi de keser. Program bunu fark ederse PC sesini
+kendiliğinden geri açar ve uyarı gösterir. O durumda çözüm:
+1. Ücretsiz **VB-CABLE** sanal ses kartını kur (vb-audio.com/Cable).
+2. Yansıtırken Windows ses çıkışını (sağ alttaki hoparlör simgesi) **CABLE Input** yap.
+3. Program o sanal kartın sesini TV'ye gönderir, PC hoparlöründen ses çıkmaz.
+   Bitince çıkışı tekrar kendi hoparlörüne al.
 
 ## Telefonda kullanım (Android 10+)
 1. `EkranYansit.apk`'yı kur, aç.
@@ -25,8 +40,10 @@ Bazı uygulamalar (Netflix, bazı banka/ödeme uygulamaları) sesinin veya gör�
 kaydedilmesine izin vermez; onlarda ses gitmez ya da ekran siyah görünür.
 
 ## İpuçları
-- Görüntü takılıyorsa çözünürlüğü 720p'ye, FPS'yi 15–20'ye indir.
-- Ses görüntünün biraz önünde/arkasındaysa adrese `?tampon=0.15` ekle (sayı büyüdükçe ses gecikir).
+- Görüntü takılıyorsa önce **Kalite**'yi, sonra **Çözünürlük**'ü düşür. 4K için güçlü bir Wi-Fi
+  (5 GHz, modeme yakın TV) ya da PC'yi kabloyla modeme bağlamak gerekir.
+- Gecikmeyi görmek için adrese `?istat=1` ekle (sağ üstte gecikme ve çözünürlük yazar).
+- Ses görüntüyle kaymışsa PC'deki **Senkron** düğmeleriyle ayarla.
 - TV sayfası açılıyor ama görüntü gelmiyorsa adresin sonuna `?mod=resim` ekle (uyumlu mod, sessiz).
 - Adresi TV tarayıcısında **yer imlerine** ekle, bir dahakine tek tıkla açılsın.
   (Modem PC'ye farklı IP verirse adres değişebilir; modemden sabit IP atayabilirsin.)
@@ -42,5 +59,5 @@ Klasörün **içindekileri** (`.github`, `android`, `ortak`, `pc`, `README.md`) 
 - `pc/ekran_yansit.py` — Windows programı (Python)
 - `android/` — Telefon uygulaması (Kotlin)
 
-Bağlantı: WebSocket üzerinden JPEG kareler + 48 kHz PCM ses; WebSocket'i desteklemeyen
-eski TV'ler için sessiz MJPEG ve tek-resim modları.
+Bağlantı: WebSocket üzerinden parçalı MP4 (H.264 + AAC, Media Source Extensions). Yedekler:
+JPEG kareler + PCM ses, sessiz MJPEG ve tek-resim. Telefon sürümü şimdilik JPEG modunu kullanır.
